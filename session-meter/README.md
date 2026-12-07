@@ -7,9 +7,17 @@ A docked pane that shows what is happening in a Claude Code session while you wo
 ## What it shows
 
 - **Context**: what fills the context window by category, where auto-compact kicks in, the context size over turns, and the three heaviest items (memory files, MCP servers, the skills listing, slash commands, agents).
-- **Limits**: the 5-hour and 7-day usage windows, time to reset, and whether the current pace lasts until the reset.
-- **Tools**: recent tool calls with their target and duration; running calls stay on top, subagent calls are marked `↳`.
+- **Limits**: the 5-hour and 7-day usage windows, time to reset, and whether the current pace lasts until the reset. On API billing, where no window is reported, the box is left out entirely instead of shown empty. It is also the one box that gives way on a pane too short for all six, so the five below always fit.
+- **Timeline**: the current turn as a lane per loop (main, then each subagent), one cell per moment: a tool call, a model request, a failed call, or an idle gap, with the turn's axis and a legend. A plugin reload between turns rebuilds it from the requests the meter logged, so its lanes and durations do not fall back to zero.
+- **Where time went**: the main loop's wall-clock split three ways, model, tools and idle, each with its share. A turn rebuilt from requests shows model time and leaves tools and idle as `-`, since only model time was recorded.
+- **Slowest**: the three slowest finished steps of the current turn, with the loop they ran on and how long they took.
 - **Requests**: each model request with its loop (main or subagent type), input and output tokens, cache hit rate and duration. A low cache rate turns yellow or red.
+
+Every box draws from the first moment, even before the first reply: the empty ones show dim placeholders (`-`, a dotted baseline) with the same border and the same rows, so the pane never shrinks or jumps as data arrives. The three-slot lists (consumers, shares, slowest) keep exactly three rows. The optional rows (extra legend lines, lanes, request rows) drop away on a short pane; the five boxes themselves never do. The frame is sized two cells inside the reported width, so the closing `│` and `╮` are always drawn.
+
+## Colours
+
+One calm palette, drawn as raw hex so it reads the same on every theme: a dark grey frame with bright white titles, muted grey for secondary text and baseline dots, and restrained accents — green for tools and a healthy window, lavender for model and messages, blue for the system prompt and tools, amber for MCP, skills and memory, coral for failures, dim grey for idle.
 
 ## The note to the model
 
@@ -73,7 +81,9 @@ claude plugin marketplace add arasovic/claude-code-mods
 claude plugin install session-meter@claude-code-mods
 ```
 
-Restart Claude Code. The pane opens on its own in a terminal 144 columns or wider; otherwise type `/ctx`. In the desktop app it does not open on its own, since the app shows context in its own sidebar; `/ctx` opens it there too. It docks beside the transcript in fullscreen mode, from 110 columns.
+Restart Claude Code. The pane opens on its own in a terminal 144 columns or wider; otherwise type `/ctx`. In the desktop app it does not open on its own, since the app shows context in its own sidebar; `/ctx` opens it there too. It docks beside the transcript in fullscreen mode, from 110 columns. Its tab reads **Meter**, so a side-panel mod's own pane does not share its name.
+
+The dock asks for a rail's width, 36 body columns (about 28% of a 128-column terminal), so the transcript keeps most of the screen. A width the person drags to wins, and the engine caps the dock at 45% of the terminal. At that width the context legend is one key per row, the Requests columns tighten to single cells of air, and every figure (`1.2M`, `17m16s`) stays whole while only names are cut.
 
 To keep the screen clear, turn off **Open the pane at start** in `/config` (the `autoOpen` option). `/ctx` still opens the pane, and the notes to the model still go out.
 

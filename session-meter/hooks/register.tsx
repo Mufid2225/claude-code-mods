@@ -1,15 +1,20 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, SessionContextBreakdown } from 'claude-code'
 
-import type { MeterBreakdown, MeterItem, MeterNote, MeterReading, MeterRequest, MeterReset, MeterResume, MeterSample, MeterTool } from '../types'
+import type { MeterBreakdown, MeterItem, MeterLane, MeterNote, MeterReading, MeterRequest, MeterReset, MeterResume, MeterSample, MeterSpan, MeterTurn } from '../types'
 
 const PANE = 'ctx'
+// The dock asks for 36 body columns, about 28% of a 128-column terminal: the transcript keeps the room,
+// as an editor's side rail does. The engine caps the dock at 45% of the terminal and floors it at 24.
+const COLUMNS = 36
 // A level fires again only once its figure has fallen this far below it: a window reset or a /compact.
 const REARM = 10
 // Pace needs this much history in the current window before it projects anything.
 const PACE_MIN_MS = 10 * 60_000
 const EIGHTHS = ' ▏▎▍▌▋▊▉'
 const KEEP = 30
+// Spans kept per turn; a long agentic turn keeps its latest ones.
+const SPANS = 400
 
 export const levels = (contextAt: number) => [
   { id: 'five_hour:80', kind: 'five_hour', at: 80 },
@@ -54,8 +59,9 @@ const breakdown = atom({ plugin: 'session-meter', key: 'breakdown' } as const, n
 const history = atom({ plugin: 'session-meter', key: 'history' } as const, [] as number[])
 const samples = atom({ plugin: 'session-meter', key: 'samples' } as const, [] as MeterSample[])
 const notes = atom({ plugin: 'session-meter', key: 'notes' } as const, [] as MeterNote[])
-const tools = atom({ plugin: 'session-meter', key: 'tools' } as const, [] as MeterTool[])
 const requests = atom({ plugin: 'session-meter', key: 'requests' } as const, [] as MeterRequest[])
+// The turn as a timeline, copied from turn-timeline: lanes per loop, a span per model request and tool call.
+const turn = atom({ plugin: 'session-meter', key: 'turn' } as const, null as MeterTurn | null)
 // The reset the model asked for, run when its turn ends, and the next step it leaves behind. Held by the host, so a
 // hot reload of this module between the call, the reset and the Continue's dequeue keeps them.
 const pending = atom({ plugin: 'session-meter', key: 'pending' } as const, null as MeterReset | null)
@@ -149,7 +155,8 @@ export const braille = (values: readonly number[], max: number, cols: number, ro
 
 export const cells = (part: number, whole: number, width: number) => (whole > 0 ? Math.round((part / whole) * width) : 0)
 
-export const tokens = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}k` : String(n))
+export const tokens = (n: number) =>
+  n >= 1_000_000 ? `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1)}M` : n >= 1000 ? `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}k` : String(n)
 
 export const heaviest = (b: Pick<SessionContextBreakdown, 'memoryFiles' | 'mcpTools' | 'skills' | 'slashCommands' | 'agents'>) => {
   const servers = new Map<string, number>()
@@ -177,6 +184,119 @@ export const target = (input: Record<string, unknown>) => {
 
 export const toolName = (tool: string) => (tool.startsWith('mcp__') ? (tool.split('__').at(-1) ?? tool) : tool)
 
+// --- the turn as a timeline, copied from turn-timeline -----------------------------------
+// Two mods cannot import each other, so what the Timeline, Where time went and Slowest boxes draw is carried here.
+// A span is one model request or tool call on a loop's lane; a turn holds the lanes opened so far.
+
+export const clock = (ms: number) => {
+  const s = Math.max(0, ms / 1000)
+  if (s < 10) return `${s.toFixed(1)}s`
+  if (s < 60) return `${Math.round(s)}s`
+  const r = Math.round(s)
+  return r % 60 ? `${Math.floor(r / 60)}m${r % 60}s` : `${r / 60}m`
+}
+
+const live = (s: MeterSpan, now: number) => s.end ?? now
+
+// One lane's cells: a tool call wins a cell over a model request, and any overlap counts, so a short call still shows.
+export const laneCells = (spans: readonly MeterSpan[], start: number, end: number, cols: number, now: number) => {
+  const step = Math.max(1, end - start) / Math.max(1, cols)
+  return Array.from({ length: cols }, (_, i) => {
+    const t0 = start + i * step
+    const t1 = t0 + step
+    const hits = spans.filter(s => s.start < t1 && live(s, now) > t0)
+    const tool = hits.find(s => s.kind === 'tool')
+    if (tool) return tool.ok === false ? 'failed' : 'tool'
+    return hits.length ? 'model' : 'idle'
+  })
+}
+
+// Where the main loop's wall-clock went, sampled: at each instant the oldest running tool, else a model request, else idle.
+export const breakdownOf = (spans: readonly MeterSpan[], start: number, end: number, now: number, samples = 600) => {
+  const totals = new Map<string, number>()
+  const span = Math.max(1, end - start)
+  const step = span / samples
+  for (let i = 0; i < samples; i++) {
+    const t = start + (i + 0.5) * step
+    const running = spans.filter(s => s.start <= t && live(s, now) > t)
+    const tool = running.filter(s => s.kind === 'tool').sort((a, b) => a.start - b.start)[0]
+    const key = tool ? tool.name : running.length ? 'model' : 'idle'
+    totals.set(key, (totals.get(key) ?? 0) + step)
+  }
+  return [...totals].map(([name, ms]) => ({ name, ms, pct: span > 0 ? (ms / span) * 100 : 0 })).sort((a, b) => b.ms - a.ms)
+}
+
+// An axis row with a few round labels, each left-aligned at its column and never overlapping the last.
+export const axis = (duration: number, cols: number) => {
+  const STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600].map(s => s * 1000)
+  const step = STEPS.find(s => duration / s <= 3) ?? 3_600_000
+  let row = ''
+  for (let t = 0; t <= duration; t += step) {
+    const col = Math.round((t / Math.max(1, duration)) * Math.max(0, cols - 1))
+    const label = t === 0 ? '0' : clock(t)
+    if (col < row.length + 1 && row.length) continue
+    if (col + label.length > cols) break
+    row = row.padEnd(col) + label
+  }
+  return row
+}
+
+// Consecutive cells of one colour as one part of a real bar.
+const runs = (cells: readonly Seg[]) =>
+  cells.reduce<{ n: number; c?: string }[]>((out, s) => {
+    const last = out.at(-1)
+    if (last && last.c === s.c) last.n += s.t.length
+    else out.push({ n: s.t.length, c: s.c })
+    return out
+  }, [])
+
+// A name column that keeps a blank cell before what follows: "general-purpose" reads "general-…",
+// and a numbered lane keeps its number: "general-purpose 2" reads "genera… 2".
+export const column = (text: string, w: number) => {
+  if (text.length < w) return text.padEnd(w)
+  const n = / \d+$/.exec(text)?.[0] ?? ''
+  return `${text.slice(0, Math.max(0, w - 2 - n.length))}…${n} `
+}
+
+// Opens a span on its loop's lane, adding the lane on first sight; returns the span id to close it with.
+const openSpan = async ($: EngineInterface, agentId: string | undefined, kind: MeterSpan['kind'], name: string, detail: string) => {
+  const at = await $.clock.now()
+  const lane = agentId ?? 'main'
+  const label = agentId ? await agentLabel($, agentId) : 'main'
+  const id = `${lane}:${kind}:${at}:${Math.random().toString(36).slice(2, 6)}`
+  await update($, turn, t => {
+    const base = t ?? { start: at, lanes: [{ id: 'main', label: 'main' }], spans: [] }
+    const same = base.lanes.filter(l => l.label === label || l.label.startsWith(`${label} `)).length
+    const lanes = base.lanes.some(l => l.id === lane) ? base.lanes : [...base.lanes, { id: lane, label: same ? `${label} ${same + 1}` : label }]
+    return { ...base, lanes, spans: [...base.spans, { id, lane, kind, name, detail, start: at }].slice(-SPANS) }
+  })
+  return id
+}
+
+const closeSpan = async ($: EngineInterface, id: string, ok?: boolean) => {
+  const end = await $.clock.now()
+  await update($, turn, t => (t ? { ...t, spans: t.spans.map(s => (s.id === id ? { ...s, end, ok } : s)) } : t))
+}
+
+// A module reloaded mid-session starts with an empty turn, while the requests it logged across the reload stay.
+// Those requests already carry a loop, a start and a duration, so the timeline can be rebuilt from them rather
+// than sitting at 0.0s: one model span per request, a lane per agent it ran on. Tool and idle time were never
+// recorded that way, and are left unknown instead of counted as zero.
+export const requestsTurn = (asks: readonly MeterRequest[]): MeterTurn | null => {
+  if (!asks.length) return null
+  const lanes: MeterLane[] = []
+  const spans: MeterSpan[] = []
+  // Newest first in the log; the timeline reads oldest first.
+  for (const q of [...asks].reverse()) {
+    const lane = q.agent === 'main' || !q.agent ? 'main' : `agent:${q.agent}`
+    if (!lanes.some(l => l.id === lane)) lanes.push({ id: lane, label: q.agent || 'main' })
+    const start = Number.isFinite(q.at) ? q.at : 0
+    const end = start + (Number.isFinite(q.ms) ? Math.max(0, q.ms) : 0)
+    spans.push({ id: `request:${lanes.length}:${spans.length}`, lane, kind: 'model', name: 'model', detail: '', start, end })
+  }
+  return { start: Math.min(...spans.map(s => s.start)), end: Math.max(...spans.map(s => s.end ?? s.start)), lanes, spans }
+}
+
 // Rows are runs of styled text. The terminal draws them on a grid of cells, so frames pad and cut them exactly.
 // Other surfaces draw text in a proportional font, where spaces line nothing up: there a row is a flex line.
 // `fill` stretches, `w` is a column that many characters wide (`right` aligns it), `keep` never gives way when
@@ -188,8 +308,47 @@ type Spark = { spark: readonly number[]; max: number; c: string }
 type Group = { group: Row }
 type Row = (Seg | Bar | Spark | Group)[]
 
+// One calm palette for the whole pane, in raw hex so it reads the same on every theme. Borders and baseline
+// dots stay dark so the eye lands on the data; the accents are muted rather than the terminal's saturated ANSI.
+export const PALETTE = {
+  border: '#3f3f46',
+  title: '#f4f4f5',
+  text: '#f4f4f5',
+  secondary: '#71717a',
+  baseline: '#3f3f46',
+  silver: '#a1a1aa',
+  green: '#4ade80',
+  lavender: '#a78bfa',
+  blue: '#60a5fa',
+  amber: '#fbbf24',
+  cyan: '#2dd4bf',
+  idle: '#52525b',
+  red: '#f87171',
+  track: '#27272a',
+} as const
+
+// What each context category is filled with, by its name as the engine reports it: system in blue, MCP in
+// amber, memory and skills in cyan, agents and messages in lavender, anything else a soft silver.
+export const categoryColor = (name: string) => {
+  const n = name.toLowerCase()
+  if (n.includes('system')) return PALETTE.blue
+  if (n.includes('mcp')) return PALETTE.amber
+  if (n.includes('memory') || n.includes('skill')) return PALETTE.cyan
+  if (n.includes('agent') || n.includes('message')) return PALETTE.lavender
+  return PALETTE.silver
+}
+
 // The empty part of a bar where the surface draws real bars.
-const TRACK = 'userMessageBackgroundHover'
+const TRACK = PALETTE.track
+// The name column of a lane, a tool or a model share row, shared by the Timeline and Where time went.
+const LABEL_W = 10
+// Each lane cell as the timeline draws it: a running tool, a failed one, a model request, an idle gap.
+const CELL: Record<'tool' | 'failed' | 'model' | 'idle', Seg> = {
+  tool: { t: '█', c: PALETTE.green },
+  failed: { t: '█', c: PALETTE.red },
+  model: { t: '▒', c: PALETTE.lavender },
+  idle: { t: '·', c: PALETTE.idle },
+}
 
 const segs = (row: Row): Seg[] => row.flatMap(s => ('t' in s ? [s] : 'cells' in s ? s.cells : 'group' in s ? segs(s.group) : []))
 
@@ -213,14 +372,21 @@ export const fit = (row: Row, w: number): Seg[] => {
   return out
 }
 
-const spread = (left: Row, right: Row, w: number): Row => [...left, { t: ' '.repeat(Math.max(1, w - width(left) - width(right))), fill: true }, ...right]
+// The left half gives way first, so a long name or target never pushes a duration off the box.
+// `cut` is off where the surface draws a proportional font and cuts the text itself.
+const spread = (left: Row, right: Row, w: number, cut = true): Row => {
+  const room = Math.max(0, w - width(right) - 1)
+  const kept = cut && width(left) > room ? fit(left, room) : left
+  return [...kept, { t: ' '.repeat(Math.max(1, w - width(kept) - width(right))), fill: true }, ...right]
+}
 
-const zone = (pct: number) => (pct >= 80 ? 'error' : pct >= 60 ? 'warning' : 'success')
+// A calm green as the window fills, amber past 60%, coral past 80%.
+export const zone = (pct: number) => (pct >= 80 ? PALETTE.red : pct >= 60 ? PALETTE.amber : PALETTE.green)
 
 // The meter's fill split at the zone edges, so a real bar warms as it fills, as the terminal's cells do.
 export const zoneParts = (pct: number) => {
   const p = Math.min(100, Math.max(0, pct))
-  return [{ n: Math.min(p, 60), c: 'success' }, { n: Math.min(Math.max(p - 60, 0), 20), c: 'warning' }, { n: Math.max(p - 80, 0), c: 'error' }, { n: 100 - p }]
+  return [{ n: Math.min(p, 60), c: PALETTE.green }, { n: Math.min(Math.max(p - 60, 0), 20), c: PALETTE.amber }, { n: Math.max(p - 80, 0), c: PALETTE.red }, { n: 100 - p }]
 }
 
 // A meter with eighth-cell precision; filled cells take the colour of the zone they sit in, so the bar warms as it fills.
@@ -230,7 +396,7 @@ export const meter = (pct: number, w: number): Seg[] => {
   for (let i = 0; i < w; i++) {
     const left = eighths - i * 8
     const ch = left >= 8 ? '█' : left > 0 ? (EIGHTHS[left] ?? ' ') : '·'
-    const seg = left > 0 ? { t: ch, c: zone(((i + 1) / w) * 100) } : { t: ch, d: true }
+    const seg: Seg = left > 0 ? { t: ch, c: zone(((i + 1) / w) * 100) } : { t: ch, c: PALETTE.baseline }
     const prev = out.at(-1)
     if (prev && prev.c === seg.c && prev.d === seg.d) prev.t += ch
     else out.push(seg)
@@ -349,7 +515,8 @@ export const register: Register = (on, options) => {
     await refresh($)
     await sample($, (await read($, reading)).limits)
     // Only the terminal REPL: the desktop app runs without one and shows context in its own sidebar.
-    if (options.autoOpen !== false && e.surface === 'terminal') void $.ui.open({ id: PANE, title: 'Session' })
+    // `Meter`, not `Session`: the side panel mod names its pane that too, and the two show as one tab row.
+    if (options.autoOpen !== false && e.surface === 'terminal') void $.ui.open({ id: PANE, title: 'Meter', columns: COLUMNS })
     return next(e)
   })
 
@@ -363,7 +530,7 @@ export const register: Register = (on, options) => {
 
   on('command.run', { command: 'ctx' }, async $ => {
     await refresh($)
-    const opened = await $.ui.open({ id: PANE, title: 'Session' })
+    const opened = await $.ui.open({ id: PANE, title: 'Meter', columns: COLUMNS })
     return { text: opened.isPlaced ? 'Session pane opened.' : `Session pane is waiting: ${opened.reason}` }
   })
 
@@ -449,6 +616,9 @@ export const register: Register = (on, options) => {
   on('turn.complete', async ($, e, next) => {
     const result = await next(e)
     if (e.agentId !== undefined) return result
+    // Nothing of the main loop's own runs past its end: a step whose close never landed ends here.
+    const endedAt = await $.clock.now()
+    await update($, turn, t => (t ? { ...t, end: endedAt, spans: t.spans.map(s => (s.lane === 'main' && s.end === undefined ? { ...s, end: endedAt } : s)) } : t))
     const job = await read($, pending)
     if (!job) return result
     await update($, pending, () => null)
@@ -513,19 +683,27 @@ export const register: Register = (on, options) => {
     return result
   })
 
-  on('tool.call', async ($, e, next) => {
+  on('turn.start', async ($, e, next) => {
     const at = await $.clock.now()
-    const id = e.tool_use_id ?? `${e.tool}:${at}`
-    const entry: MeterTool = { id, name: toolName(e.tool), target: target(e as unknown as Record<string, unknown>), sub: e.agentId !== undefined, at }
-    await update($, tools, list => [entry, ...list.filter(t => t.id !== id)].slice(0, KEEP))
+    await update($, turn, () => ({ start: at, lanes: [{ id: 'main', label: 'main' }], spans: [] }))
+    return next(e)
+  })
+
+  on('tool.call', async ($, e, next) => {
+    // The timeline is a convenience: a failed write must never block the tool.
+    let span: string | undefined
+    try {
+      span = await openSpan($, e.agentId, 'tool', toolName(e.tool), target(e as unknown as Record<string, unknown>))
+    } catch {
+      span = undefined
+    }
     let ok = false
     try {
       const result = await next(e)
       ok = result.deny === undefined && !result.isError
       return result
     } finally {
-      const ms = (await $.clock.now()) - at
-      await update($, tools, list => list.map(t => (t.id === id ? { ...t, ms, ok } : t)))
+      if (span) await closeSpan($, span, ok).catch(() => undefined)
     }
   })
 
@@ -533,6 +711,12 @@ export const register: Register = (on, options) => {
     const at = await $.clock.now()
     const isMain = e.agentId === undefined
     if (isMain && e.index === 0) isTextShown = false
+    let span: string | undefined
+    try {
+      span = await openSpan($, e.agentId, 'model', 'model', '')
+    } catch {
+      span = undefined
+    }
     const stream = next(e)
     // Read per chunk, not from the result: the engine can start a tool call before the step's result returns.
     for await (const chunk of stream) {
@@ -540,6 +724,7 @@ export const register: Register = (on, options) => {
       yield chunk
     }
     const result = await stream.result
+    if (span) await closeSpan($, span).catch(() => undefined)
     const usage = result.usage
     if (usage) {
       try {
@@ -557,18 +742,29 @@ export const register: Register = (on, options) => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text } = $.ui.resolve(e)
-    const b = await read($, breakdown)
+    const raw = await read($, breakdown)
     const r = await read($, reading)
     const turns = await read($, history)
     const list = await read($, samples)
     const sent = await read($, notes)
-    const calls = await read($, tools)
     const asks = await read($, requests)
+    const t = (await read($, turn)) ?? null
     const now = await $.clock.now()
-    const w = Math.max(28, e.props.bodyColumns - 1)
+    // Two cells short of the body: some surfaces count the rightmost cell in `bodyColumns` but never draw it,
+    // so a frame sized to the count loses its │ and its ╮ at the edge.
+    const w = Math.max(24, e.props.bodyColumns - 3)
     const inner = w - 6
+    // A module reloaded mid-turn keeps the turn it had; one reloaded between turns rebuilds it from the requests
+    // it logged, so the timeline and its shares show real durations rather than 0.0s.
+    const shownTurn = (await read($, turn)) ?? requestsTurn(asks)
     const isGrid = e.surface === 'terminal'
-    if (!b) return <Text dimColor>Waiting for the first context reading.</Text>
+    // A session before its first measurement still draws every box, with zeros and dim placeholders.
+    const b: MeterBreakdown = raw ?? { percent: 0, tokens: 0, window: 0, categories: [], heaviest: [] }
+
+    // Every string that reaches a grid row is cut here, so a long model or lane name can never wrap the │.
+    const clip = (s: string, max: number) => (max <= 0 ? '' : s.length <= max ? s : `${s.slice(0, Math.max(0, max - 1))}…`)
+    const pctText = (p: number) => `${Number.isFinite(p) ? Math.round(Math.min(100, Math.max(0, p))) : 0}%`
+    const BLANK: Row = [{ t: '' }]
 
     const draw = (row: Row, width: number) =>
       fit(row, width).map((s, j) => <Text key={String(j)} color={s.c} dimColor={s.d} bold={s.b}>{s.t}</Text>)
@@ -579,12 +775,12 @@ export const register: Register = (on, options) => {
         if ('cells' in s) {
           // The engine takes a flexGrow up to 10000, so parts are weighed per thousand.
           const total = Math.max(1, s.parts.reduce((n, p) => n + p.n, 0))
-          return <Box flexGrow={1} height={0.5}>{s.parts.map(p => <Box flexGrow={(p.n / total) * 1000} backgroundColor={p.c ?? TRACK} />)}</Box>
+          return <Box flexGrow={1} height={0.5}>{s.parts.map(p => <Box flexGrow={(Math.max(0, p.n) / total) * 1000} backgroundColor={p.c ?? TRACK} />)}</Box>
         }
         if ('spark' in s)
           return (
             <Box flexGrow={1} height={2} alignItems="flex-end">
-              {s.spark.map(v => <Box flexGrow={1} height={`${Math.max(1, Math.round((Math.min(v, s.max) / Math.max(1, s.max)) * 100))}%`} backgroundColor={s.c} />)}
+              {s.spark.map(v => <Box flexGrow={1} height={`${Math.max(1, Math.round((Math.min(v, Math.max(1, s.max)) / Math.max(1, s.max)) * 100))}%`} backgroundColor={s.c} />)}
             </Box>
           )
         // As on the grid, a spacer keeps at least a cell, so a cut name never runs into the number after it.
@@ -593,105 +789,63 @@ export const register: Register = (on, options) => {
         return s.w || s.keep ? <Box width={s.w} flexShrink={0} justifyContent={s.right ? 'flex-end' : 'flex-start'}>{text}</Box> : text
       })
     const line = (row: Row) => (row.length ? <Box alignItems="center">{items(row)}</Box> : <Box height={0.5} />)
-    const frame = (title: string, tone: string, rows: Row[], right = '') => {
+    const frame = (title: string, tone: string, rows: Row[], right = '', gap = 0) => {
+      // On the grid the border row is cut to the room the rule leaves, never left to wrap; elsewhere the
+      // title arrives whole and the surface's own truncation does the cutting.
+      const label = isGrid ? clip(right, Math.max(0, w - 6 - title.length - 4)) : right
       if (!isGrid)
         return (
-          <Box flexDirection="column" marginTop={2} borderStyle="round" borderColor={tone} borderDimColor>
+          <Box flexDirection="column" marginTop={gap} borderStyle="round" borderColor={PALETTE.border}>
             <Box marginBottom={1}>
               <Box flexShrink={0}>
-                <Text color={tone} bold>{title}</Text>
+                <Text color={PALETTE.title} bold>{title}</Text>
               </Box>
               <Box flexGrow={1} minWidth={1} />
-              {right ? <Text dimColor wrap="truncate-end">{right}</Text> : null}
+              {right ? <Text color={PALETTE.secondary} wrap="truncate-end">{label}</Text> : null}
             </Box>
             {rows.map(line)}
           </Box>
         )
-      const rule = Math.max(0, w - 6 - title.length - (right ? right.length + 2 : 0))
+      const rule = Math.max(0, w - 6 - title.length - (label ? label.length + 2 : 0))
+      // The frame is one dark grey and the title one bright white, whatever tone the box's own verdict takes:
+      // the accent lives in the data, not in the box around it.
       return (
-        <Box key={title} flexDirection="column" marginTop={1}>
+        <Box key={title} flexDirection="column" marginTop={gap}>
           <Text>
-            <Text color={tone} dimColor>╭─ </Text>
-            <Text color={tone} bold>{title}</Text>
-            <Text color={tone} dimColor> {'─'.repeat(rule)}</Text>
-            {right ? <Text dimColor> {right} </Text> : null}
-            <Text color={tone} dimColor>─╮</Text>
+            <Text color={PALETTE.border}>╭─ </Text>
+            <Text color={PALETTE.title} bold>{title}</Text>
+            <Text color={PALETTE.border}> {'─'.repeat(rule)}</Text>
+            {label ? <Text color={PALETTE.silver}> {label} </Text> : null}
+            <Text color={PALETTE.border}>─╮</Text>
           </Text>
           {rows.map((row, i) => (
             <Text key={String(i)}>
-              <Text color={tone} dimColor>│  </Text>
+              <Text color={PALETTE.border}>│  </Text>
               {draw(row, inner)}
-              <Text color={tone} dimColor>  │</Text>
+              <Text color={PALETTE.border}>  │</Text>
             </Text>
           ))}
-          <Text color={tone} dimColor>╰{'─'.repeat(w - 2)}╯</Text>
+          <Text color={PALETTE.border}>╰{'─'.repeat(w - 2)}╯</Text>
         </Box>
       )
     }
 
-    // Context: one stacked bar of what fills it, the compaction mark, a legend, the size over turns, the heaviest items.
-    const used = b.categories.filter(c => c.kind === 'used' && c.tokens > 0)
-    const bar: Seg[] = used.map(c => ({ t: '█'.repeat(cells(c.tokens, b.window, inner)), c: c.color }))
-    const filled = width(bar)
-    const mark = b.threshold === undefined ? -1 : Math.min(inner - 1, cells(b.threshold, b.window, inner))
-    for (let i = filled; i < inner; i++) bar.push(i === mark ? { t: '┊', c: 'warning' } : { t: '·', d: true, c: mark >= 0 && i > mark ? 'error' : undefined })
-    // Real bars mark the compaction point by tinting the room past it.
-    const usedTokens = used.reduce((n, c) => n + c.tokens, 0)
-    const free = Math.max(0, (b.threshold ?? b.window) - usedTokens)
-    const parts = [...used.map(c => ({ n: c.tokens, c: c.color })), { n: free }, { n: Math.max(0, b.window - usedTokens - free), c: 'diffRemovedDimmed' }]
-    // The legend is a two-column grid, names left and counts right-aligned in each column.
-    const colW = Math.floor((inner - 3) / 2)
-    const keys = [
-      ...used.map(c => ({ mark: '■', c: c.color, name: c.name, n: tokens(c.tokens) })),
-      ...(b.threshold === undefined ? [] : [{ mark: isGrid ? '┊' : '■', c: isGrid ? 'warning' : 'diffRemovedDimmed', name: 'compacts at', n: tokens(b.threshold) }]),
-    ]
-    const key = (k: (typeof keys)[number]): Row =>
-      spread([{ t: `${k.mark} `, c: k.c, keep: true }, { t: isGrid ? k.name.slice(0, colW - k.n.length - 3) : k.name }], [{ t: k.n, d: true, keep: true }], colW)
-    const legend: Row[] = []
-    for (let i = 0; i < keys.length; i += 2) {
-      const [a, z] = [keys[i], keys[i + 1]]
-      if (a) legend.push([{ group: key(a) }, ...(z ? [{ t: '   ' }, { group: key(z) }] : [{ group: [] }])])
-    }
-    const last = turns.at(-1)
-    const prev = turns.at(-2)
-    const delta = last !== undefined && prev !== undefined ? last - prev : undefined
-    const chartCols = inner - 12
-    const chart = turns.length < 2 ? [] : braille(turns, b.window, chartCols, 2)
-    const change: Seg = { t: `${delta !== undefined && delta >= 0 ? '+' : '-'}${tokens(Math.abs(delta ?? 0))}`, b: true }
-    const contextRows: Row[] = [
-      spread([{ t: tokens(b.tokens), b: true, keep: true }, { t: ` of ${tokens(b.window)}`, d: true }], [{ t: `${Math.round(b.percent)}%`, c: zone(b.percent), b: true, keep: true }], inner),
-      [],
-      [{ cells: bar, parts }],
-      [],
-      ...legend,
-      [],
-      ...(!chart.length
-        ? [[{ t: 'Size over turns shows after two turns.', d: true }]]
-        : isGrid
-          ? [
-              [{ t: chart[0] ?? '', c: 'suggestion' }, { t: '  ' }, change],
-              [{ t: chart[1] ?? '', c: 'suggestion' }, { t: '  last turn', d: true }],
-            ]
-          : [[{ spark: turns.slice(-chartCols * 2), max: b.window, c: 'suggestion' }, { t: '  ' }, change, { t: '  last turn', d: true }]]),
-      ...(b.heaviest.length ? [[] as Row, ...b.heaviest.map(item => spread([{ t: '▸ ', d: true }, { t: item.name }], [{ t: tokens(item.tokens), d: true, keep: true }], inner))] : []),
-    ]
-
-    // Limits: each window's meter, its reset, and whether the current pace lasts until then.
+    // --- Limits: only the windows the machine reports; nothing at all on API billing -----------------
     const limitRows: Row[] = []
     const tones: string[] = []
-    const glance: Row = [{ t: 'ctx ', d: true }, { t: `${Math.round(b.percent)}%`, c: zone(b.percent), b: true, keep: true }]
+    const glance: Row = [{ t: 'ctx ', d: true }, { t: pctText(b.percent), c: zone(b.percent), b: true, keep: true }]
     for (const win of WINDOWS) {
       const limit = r.limits.find(l => l.kind === win.kind)
       if (!limit) continue
       const p = pace(list, win.kind, now)
-      const tone = limit.percentUsed >= 80 || (p.kind === 'full' && p.inMs < 3_600_000) ? 'error' : p.kind === 'full' ? 'warning' : 'success'
+      const tone = limit.percentUsed >= 80 || (p.kind === 'full' && p.inMs < 3_600_000) ? PALETTE.red : p.kind === 'full' ? PALETTE.amber : PALETTE.green
       tones.push(tone)
-      const pct = `${Math.round(limit.percentUsed)}%`.padStart(4)
+      const pct = pctText(limit.percentUsed).padStart(4)
       const reset = `↻${duration(resetsIn(limit.resetsAt, now))}`.padEnd(7)
-      if (limitRows.length) limitRows.push([])
+      if (limitRows.length) limitRows.push(BLANK)
       limitRows.push([
         { t: `${win.label} `, b: true, w: 3 },
-        { cells: [{ t: '▕', d: true }, ...meter(limit.percentUsed, inner - 18), { t: '▏', d: true }], parts: zoneParts(limit.percentUsed) },
+        { cells: [{ t: '▕', d: true }, ...meter(limit.percentUsed, Math.max(1, inner - 18)), { t: '▏', d: true }], parts: zoneParts(limit.percentUsed) },
         { t: ` ${pct} `, c: tone, b: true, w: 6, right: true },
         { t: reset, d: true, w: 8, right: true },
       ])
@@ -701,69 +855,298 @@ export const register: Register = (on, options) => {
         p.kind === 'measuring'
           ? [under, { t: 'measuring pace…', d: true }]
           : p.kind === 'full'
-            ? [under, { t: `full in ~${duration(p.inMs)} at this pace`, c: tone }]
+            ? [under, { t: clip(`full in ~${duration(p.inMs)} at this pace`, inner - 3), c: tone }]
             : [under, { t: 'lasts until the reset at this pace', d: true }],
       )
-      glance.push({ t: `   ${win.label} `, d: true }, { t: `${Math.round(limit.percentUsed)}%`, c: tone, b: true, keep: true })
+      glance.push({ t: `   ${win.label} `, d: true }, { t: pctText(limit.percentUsed), c: tone, b: true, keep: true })
     }
     // toTimeString starts with the local HH:MM:SS.
     const hhmm = (ms: number) => new Date(ms).toTimeString().slice(0, 5)
-    if (sent.length) limitRows.push([], ...sent.map(n => [{ t: `${hhmm(n.at)} `, d: true, keep: true }, { t: `note sent: ${n.text}` }]))
-    const limitTone = tones.includes('error') ? 'error' : tones.includes('warning') ? 'warning' : 'success'
+    if (limitRows.length && sent.length) limitRows.push(BLANK, ...sent.map(n => [{ t: `${hhmm(n.at)} `, d: true, keep: true }, { t: clip(`note sent: ${n.text}`, inner - 6) }]))
+    const limitTone = tones.includes(PALETTE.red) ? PALETTE.red : tones.includes(PALETTE.amber) ? PALETTE.amber : PALETTE.green
 
-    // Tools and Requests share the rows left below; each keeps at least three.
-    // The top padding and glance row, each frame's two borders and top margin, and the Requests column header.
-    const fixed = 2 + (contextRows.length + 3) + (limitRows.length ? limitRows.length + 3 : 0) + 3 + 4
-    const left = Math.max(6, e.props.scroll.bodyRows - fixed)
-    const toolCount = Math.max(3, Math.ceil(left / 2))
-    const askCount = Math.max(3, left - toolCount)
+    // --- A row budget counted from what each box really draws, so the tree always fits the pane -------------
+    // The backstop: 2 preamble rows, 2 borders per box, then the fewest body rows each box can keep a body with
+    // (Context header, bar, chart, one consumer; a lane and its legend; model/tools/idle; three slowest slots;
+    // the Requests header and one row). Every extra below is spent in order until the room runs out.
+    // The five boxes are the ones the brief locks. Limits is the only optional one, so when the pane is too
+    // short for all six it is the one that goes, rather than pushing Slowest and Requests below the fold.
+    const bodyRows = Math.max(16, e.props.scroll.bodyRows)
+    // A rail shortens the fixed name column; the numbers beside it keep their width, which is what is read.
+    // Nine cells keep `general-p… 2` / `general-p…` recognisably whole, one short of the wide layout's ten.
+    const labelW = inner >= 44 ? LABEL_W : 9
+    const minBodies = (hasLimits: boolean) => 14 + (hasLimits ? limitRows.length : 0)
+    if (2 + 5 * 2 + minBodies(true) > bodyRows) limitRows.length = 0
+    // Only a pane shorter than the five boxes' own minimum can still overflow; nothing more can give way then.
+    const frames = 5 + (limitRows.length ? 1 : 0)
+    const gap = bodyRows >= 56 ? 1 : 0
+    let spare = bodyRows - 2 - frames * (2 + gap) - minBodies(limitRows.length > 0)
+    const take = (n: number) => {
+      const got = Math.max(0, Math.min(n, spare))
+      spare -= got
+      return got
+    }
+    // The order the room is spent in follows the brief: the three context consumers first, then the Requests
+    // table (a request row is the one live view a person reads), then the legend, the axis and second chart
+    // row, more lanes, and blank spacers last.
+    const consumerSlots = 1 + take(2)
+    const askSlots = Math.min(1 + KEEP, 1 + take(5))
+    // One key per row on a rail costs a row per category; the legend takes the rows it needs before blanks,
+    // and rows past the room fold into one "+N more" line. It is measured from the categories already read.
+    const legendRows = 1 + take(Math.max(0, (b.categories.filter(c => c.kind === 'used' && c.tokens > 0).length + (b.threshold === undefined ? 0 : 1)) - 1))
+    const axisSlot = take(1)
+    const chartSlots = 1 + take(1)
+    const laneSlots = 1 + take(2)
+    const blankRows = take(3)
+    // Fixed by the brief, never spent.
+    const shareSlots = 3
+    const slowSlots = 3
 
-    const shown = [...calls.filter(t => t.ok === undefined), ...calls.filter(t => t.ok !== undefined)].slice(0, toolCount)
-    const running = calls.filter(t => t.ok === undefined).length
-    const toolRows: Row[] = shown.length
-      ? shown.map(t => {
-          const icon = t.ok === undefined ? { t: '◌', c: 'warning' } : t.ok ? { t: '✓', c: 'success' } : { t: '✗', c: 'error' }
-          const time = t.ms === undefined ? '…' : elapsed(t.ms)
-          // Off the grid the surface cuts the target, and the time never gives way.
-          return spread(
-            [{ ...icon, keep: true }, { t: ` ${(t.sub ? `↳${t.name}` : t.name).padEnd(7)} `, b: !t.sub, d: t.sub, w: 11 }, { t: isGrid ? t.target.slice(0, inner - 16) : t.target, d: true }],
-            [{ t: time, d: true, keep: true }],
-            inner,
-          )
-        })
-      : [[{ t: 'No tool calls yet.', d: true }]]
-    const toolTone = shown.find(t => t.ok !== undefined)?.ok === false ? 'error' : 'success'
+    // --- Context ------------------------------------------------------------------------------------
+    const barWidth = Math.max(1, inner)
+    const bar: Seg[] = []
+    let room = barWidth
+    for (const c of b.categories.filter(x => x.kind === 'used' && x.tokens > 0)) {
+      const n = Math.min(room, cells(c.tokens, b.window, barWidth))
+      if (n > 0) {
+        bar.push({ t: '█'.repeat(n), c: categoryColor(c.name) })
+        room -= n
+      }
+    }
+    const filled = barWidth - room
+    const mark = b.threshold === undefined || b.window <= 0 ? -1 : Math.min(barWidth - 1, cells(b.threshold, b.window, barWidth))
+    for (let i = filled; i < barWidth; i++) bar.push(i === mark ? { t: '┊', c: PALETTE.amber } : { t: '·', c: mark >= 0 && i > mark ? PALETTE.red : PALETTE.baseline })
+    const usedTokens = b.categories.filter(x => x.kind === 'used').reduce((n, c) => n + Math.max(0, c.tokens), 0)
+    const free = Math.max(0, (b.threshold ?? b.window) - usedTokens)
+    const parts = [
+      ...b.categories.filter(x => x.kind === 'used' && x.tokens > 0).map(c => ({ n: c.tokens, c: categoryColor(c.name) })),
+      { n: free, c: PALETTE.track },
+      { n: Math.max(0, b.window - usedTokens - free), c: PALETTE.track },
+    ]
+    // The legend is one key per row: at a rail's width a two-column grid cut every category to `System p…`,
+    // and the token count beside it is what the person is reading. Two columns return only on a wide pane.
+    const colW = Math.max(10, Math.floor((inner - 3) / 2))
+    const perRow = inner >= 56 && inner >= 2 * colW + 3 ? 2 : 1
+    const keyPairs = [
+      ...b.categories.filter(c => c.kind === 'used' && c.tokens > 0).map(c => ({ mark: '■', c: categoryColor(c.name), name: c.name, n: tokens(c.tokens) })),
+      ...(b.threshold === undefined ? [] : [{ mark: isGrid ? '┊' : '■', c: isGrid ? PALETTE.amber : PALETTE.secondary, name: 'compacts at', n: tokens(b.threshold) }]),
+    ]
+    const cap = Math.max(1, legendRows) * perRow
+    const overflow = Math.max(0, keyPairs.length - cap)
+    // `nameKeep` is set on the grid alone: there the marker and the count stay whole and the name is cut,
+    // while off the grid the name is whole and the surface cuts it at the pane's edge.
+    const pairW = perRow === 2 ? colW : inner
+    const keyRow = (k: (typeof keyPairs)[number], nameKeep = false): Row =>
+      spread([{ t: `${k.mark} `, c: k.c, keep: true }, { t: k.name, keep: nameKeep }], [{ t: k.n, d: true, keep: true }], pairW, isGrid)
+    // A legend line holds one or two key columns; a free column stays a dim placeholder, so the box's
+    // height never depends on how many categories the session happens to have.
+    const legend: Row[] = []
+    for (let i = 0; i < Math.max(1, legendRows); i++) {
+      const a = keyPairs[i * perRow]
+      const z = keyPairs[i * perRow + 1]
+      if (!a) {
+        legend.push([{ t: '-', d: true }])
+        continue
+      }
+      const free = i === Math.max(1, legendRows) - 1 && overflow > 0 ? `+${overflow} more` : '-'
+      legend.push([{ group: keyRow(a, isGrid) }, ...(perRow === 2 ? [{ t: '   ' }, { group: z ? keyRow(z, isGrid) : [{ t: free, d: true }] } as Group] : [])])
+    }
+    const last = turns.at(-1)
+    const prev = turns.at(-2)
+    const delta = last !== undefined && prev !== undefined ? last - prev : 0
+    const chartCols = Math.max(1, inner - 12)
+    const chart = turns.length < 2 ? [] : braille(turns, b.window, chartCols, 2)
+    const change: Seg = { t: `${delta >= 0 ? '+' : '-'}${tokens(Math.abs(delta))}`, b: true }
+    // The sparkline slot keeps its first row whether or not there is a chart yet, so nothing moves at turn two.
+    const chartRows: Row[] = !chart.length
+      ? [[{ t: '·'.repeat(chartCols), c: PALETTE.baseline }], ...(chartSlots > 1 ? [[{ t: 'Size over turns shows after two turns.', d: true }] as Row] : [])]
+      : isGrid
+        ? [
+            [{ t: chart[0] ?? '', c: PALETTE.lavender }, { t: '  ' }, change],
+            ...(chartSlots > 1 ? [[{ t: chart[1] ?? '', c: PALETTE.lavender }, { t: '  last turn', c: PALETTE.secondary }] as Row] : []),
+          ]
+        : [[{ spark: turns.slice(-chartCols * 2), max: Math.max(1, b.window), c: PALETTE.lavender }, { t: '  ' }, change, { t: '  last turn', c: PALETTE.secondary }]]
+    // Consumer slots: the missing ones stay as a dim -, so the box never shrinks.
+    const consumerRows: Row[] = Array.from({ length: consumerSlots }, (_, i) => {
+      const item = b.heaviest[i]
+      return spread(
+        [{ t: '▸ ', d: true, keep: true }, { t: item ? item.name : '-', d: item === undefined }],
+        [{ t: item ? tokens(item.tokens) : '', d: true, keep: true }],
+        inner,
+        isGrid,
+      )
+    })
+    const contextRows: Row[] = [
+      spread([{ t: raw ? tokens(b.tokens) : '-', b: true, keep: true }, { t: raw ? ` of ${tokens(b.window)}` : '', d: true }], [{ t: pctText(b.percent), c: zone(b.percent), b: true, keep: true }], inner),
+      ...(blankRows >= 1 ? [BLANK] : []),
+      [{ cells: bar, parts }],
+      ...legend,
+      ...(blankRows >= 2 ? [BLANK] : []),
+      ...chartRows,
+      ...(blankRows >= 3 ? [BLANK] : []),
+      ...consumerRows,
+    ]
 
-    // A right-aligned column n wide.
-    const num = (t: string, n: number, s: Omit<Seg, 't'> = {}): Seg => ({ ...s, t: t.padStart(n), w: n, right: true })
+    // --- Timeline: the same lanes turn-timeline draws, here inside the meter ---------------------------
+    const start = shownTurn?.start ?? now
+    const isRunning = shownTurn === null || shownTurn.end === undefined || shownTurn.spans.some(s => s.end === undefined)
+    const end = shownTurn === null ? now : isRunning ? now : Math.max(shownTurn.end ?? now, shownTurn.spans.length ? Math.max(...shownTurn.spans.map(s => s.end ?? 0)) : 0)
+    const turnMs = Math.max(0, end - start)
+    const cols = Math.max(1, inner - labelW)
+    const lanes = shownTurn?.lanes ?? [{ id: 'main', label: 'main' }]
+    const laneRows: Row[] = Array.from({ length: laneSlots }, (_, i) => {
+      const lane = lanes[i]
+      // An unfilled slot keeps the lane column and a dotted baseline, so the grid never shortens.
+      if (!lane) return [{ t: column('-', labelW), d: true, w: labelW }, { t: '·'.repeat(cols), d: true }]
+      const cellsArr = laneCells(shownTurn?.spans.filter(s => s.lane === lane.id) ?? [], start, end, cols, now).map(k => CELL[k])
+      return [{ t: column(lane.label, labelW), b: lane.id === 'main', d: lane.id !== 'main', w: labelW }, { cells: cellsArr, parts: runs(cellsArr) }]
+    })
+    // The legend keeps all four keys, with at least one cell of air between a mark and the next key's name:
+    // its spacing tightens toward that floor before any key is dropped, so a narrow pane still says what the
+    // marks mean and never draws `tool▒model`.
+    const keysText = ['tool', 'model', 'failed', 'idle']
+    // Each key is `mark + one space + word`, with `gap` cells between keys. The gap shrinks to none before a
+    // key is dropped, and only a pane too narrow for all four shortens `failed` to `fail`.
+    const marks = isGrid ? ['█', '▒', '█', '·'] : ['■', '■', '■', '□']
+    const markTones: (string | undefined)[] = [PALETTE.green, PALETTE.lavender, PALETTE.red, PALETTE.idle]
+    const legendRow = (words: string[], gap: number): Row =>
+      words.flatMap((w, i): Seg[] => [
+        ...(i ? [{ t: ' '.repeat(gap), d: true }] : []),
+        { t: marks[i]!, c: markTones[i] },
+        { t: ` ${w}`, d: true },
+      ])
+    const legendFit = (words: string[], gap: number) =>
+      words.reduce((s, w) => s + 2 + w.length, 0) + gap * Math.max(0, words.length - 1)
+    // One cell of air is the floor, so a mark never runs into the word before it; below that, the words shorten.
+    const FALLBACKS = [['tool', 'model', 'failed', 'idle'], ['tool', 'model', 'fail', 'idle'], ['tool', 'mdl', 'fail', 'idle']]
+    let legendWords = keysText
+    let legendGap = 3
+    while (legendGap > 1 && legendFit(legendWords, legendGap) > inner) legendGap--
+    // The words keep their full spelling wherever they fit: only a pane too narrow for `failed` shortens it,
+    // so the first variant that fits is the one taken.
+    legendWords = FALLBACKS.find(words => legendFit(words, legendGap) <= inner) ?? FALLBACKS[FALLBACKS.length - 1]!
+    const legendKeys: Row = legendRow(legendWords, legendGap)
+    const timelineRows: Row[] = [
+      ...laneRows,
+      ...(axisSlot > 0
+        ? [
+            isGrid
+              ? [{ t: ' '.repeat(labelW) }, { t: axis(turnMs, cols), d: true }]
+              : [{ t: '', w: labelW }, { t: '0', d: true }, { t: '', fill: true }, { t: clock(turnMs), d: true }],
+          ]
+        : []),
+      legendKeys,
+    ]
+    const timelineTone = shownTurn?.spans.some(s => s.ok === false) ? PALETTE.red : PALETTE.lavender
+    const laneLabel = `${lanes.length} ${lanes.length === 1 ? 'loop' : 'loops'}`
+
+    // --- Where time went: exactly model, tools, idle, each against the whole turn ----------------------
+    const main = shownTurn?.spans.filter(s => s.lane === 'main') ?? []
+    const shares = breakdownOf(main, start, end, now)
+    const span = end - start
+    // A fresh session has no elapsed time at all; every share is zero rather than undefined.
+    const whole = Math.max(0, span)
+    const msOf = (name: string) => (Number.isFinite(shares.find(p => p.name === name)?.ms) ? (shares.find(p => p.name === name)?.ms ?? 0) : 0)
+    // A turn rebuilt from requests logged only model time: tool and idle were never recorded, so they stay
+    // unknown (a dim -) rather than claimed as zero.
+    const isRebuilt = shownTurn !== null && t === null
+    const modelMs = msOf('model')
+    const idleMs = msOf('idle')
+    // Tools are the sampled remainder, and an empty span leaves nothing to divide.
+    const toolMs = span > 0 ? Math.max(0, span - modelMs - idleMs) : 0
+    const shareBar = Math.max(1, inner - labelW - 13)
+    const shareRow = (label: string, ms: number, tone: string | undefined, dim: boolean, unknown = false): Row => {
+      if (unknown)
+        return spread([{ t: column(label, labelW), d: true, w: labelW }, { t: '·'.repeat(shareBar), d: true }], [{ t: '-', d: true, keep: true }], inner, isGrid)
+      const pct = whole > 0 && Number.isFinite(ms) ? Math.min(100, Math.max(0, (ms / whole) * 100)) : 0
+      const n = Math.round((pct / 100) * shareBar)
+      return spread(
+        [
+          { t: column(label, labelW), d: dim, w: labelW },
+          { cells: [{ t: '█'.repeat(n), c: tone, d: dim }, { t: '·'.repeat(Math.max(0, shareBar - n)), d: true }], parts: [{ n, c: tone ?? PALETTE.idle }, { n: Math.max(0, shareBar - n), c: PALETTE.track }] },
+        ],
+        [{ t: clock(ms).padStart(6), d: true, w: 6, right: true }, { t: pctText(pct).padStart(5), b: true, w: 5, right: true }],
+        inner,
+        isGrid,
+      )
+    }
+    const shareRows: Row[] = [
+      shareRow('model', modelMs, PALETTE.lavender, false, isRebuilt && main.filter(s => s.kind === 'model').length === 0),
+      shareRow('tools', toolMs, PALETTE.green, false, isRebuilt),
+      shareRow('idle', idleMs, PALETTE.idle, true, isRebuilt),
+    ]
+    const shareTone = modelMs >= toolMs && modelMs >= idleMs ? PALETTE.lavender : PALETTE.green
+
+    // --- Slowest: the three slowest finished steps, always three slots --------------------------------
+    const finished = (shownTurn?.spans ?? []).filter(s => s.end !== undefined)
+    const slowest = [...finished].sort((a, z) => (z.end ?? 0) - z.start - ((a.end ?? 0) - a.start)).slice(0, 3)
+    // A model request has no target of its own, so it is named by its place in its loop: "request 3 of 5".
+    const requestOf = (s: MeterSpan) => {
+      const mine = (shownTurn?.spans ?? []).filter(x => x.lane === s.lane && x.kind === 'model')
+      return `request ${mine.indexOf(s) + 1} of ${mine.length}`
+    }
+    const slowRows: Row[] = Array.from({ length: slowSlots }, (_, i) => {
+      const s = slowest[i]
+      if (!s)
+        return spread([{ t: '-', d: true }], [{ t: '', d: true, keep: true }], inner, isGrid)
+      const left: Row = [
+        { t: s.kind === 'model' ? 'model' : s.name, c: s.kind === 'model' ? PALETTE.lavender : s.ok === false ? PALETTE.red : PALETTE.green, b: true, keep: true },
+        { t: `  ${s.lane === 'main' ? '' : `${lanes.find(l => l.id === s.lane)?.label ?? ''}  `}${s.kind === 'model' ? requestOf(s) : s.detail}`, d: true },
+      ]
+      const took = clock((s.end ?? now) - s.start)
+      return spread(left, [{ t: took, b: true, keep: true }], inner, isGrid)
+    })
+
+    // --- Requests: a fixed header plus the slots the budget allows ------------------------------------
+    // Five columns on one line, each with a single cell of air before it: the loop name, then the four figures.
+    // Widths come from what is actually shown, so `17m16s` and a 1.2M count are never clipped into `12…`; only
+    // a very long agent name (or a huge count) gives way, and it alone.
+    const shown = asks.slice(0, askSlots)
+    const widest = (values: string[], floor: number) => Math.max(floor, 0, ...values.map(v => v.length))
+    const cacheText = (q: MeterRequest) => (q.input ? Math.round((q.cached / q.input) * 100) : 0)
+    // Each figure column holds its header word over its numbers, so none is cut: the header is what names it.
+    const need = {
+      input: widest(['in', ...shown.map(q => tokens(q.input))], 2),
+      output: widest(['out', ...shown.map(q => tokens(q.output))], 3),
+      cache: widest(['cache', ...shown.map(q => `${cacheText(q)}%`)], 5),
+      time: widest(['time', ...shown.map(q => elapsed(q.ms))], 4),
+    }
+    // The header words set a floor; the air between them is four cells, one before each figure column.
+    const figures = need.input + need.output + need.cache + need.time + 4
+    const loopW = Math.max(3, Math.min(10, inner - figures))
+    const cell = (text: string, n: number, s: Omit<Seg, 't'> = {}): Seg[] => [{ t: ' ', keep: true }, { ...s, t: clip(text, n).padStart(n), w: n, right: true }]
     // The loop column; off the grid it gives way, so the four numbers stay inside a narrow pane.
-    const loop = (s: Seg): Row => (isGrid ? [s] : [{ ...s, t: s.t.trimEnd(), w: undefined }, { t: '', fill: true }])
-    const askRows: Row[] = asks.length
-      ? [
-          [...loop({ t: 'loop'.padEnd(10), d: true, w: 10 }), num('in', 6, { d: true }), num('out', 6, { d: true }), num('cache', 7, { d: true }), num('time', 7, { d: true })],
-          ...asks.slice(0, askCount).map(q => {
-            const hit = q.input ? Math.round((q.cached / q.input) * 100) : 0
-            const cacheTone = hit < 20 ? 'error' : hit < 50 ? 'warning' : undefined
-            return [
-              ...loop({ t: isGrid ? q.agent.padEnd(10).slice(0, 10) : q.agent, b: q.agent === 'main', d: q.agent !== 'main', w: 10 }),
-              num(tokens(q.input), 6),
-              num(tokens(q.output), 6),
-              num(`${hit}%`, 7, { c: cacheTone, d: cacheTone === undefined }),
-              num(elapsed(q.ms), 7, { d: true }),
-            ]
-          }),
+    const loop = (text: string): Seg[] => (isGrid ? [{ t: clip(text, loopW).padEnd(loopW), w: loopW }] : [{ t: text }])
+    const askRows: Row[] = [
+      [...loop('loop'), ...cell('in', need.input, { d: true }), ...cell('out', need.output, { d: true }), ...cell('cache', need.cache, { d: true }), ...cell('time', need.time, { d: true })],
+      ...Array.from({ length: askSlots }, (_, i): Row => {
+        const q = shown[i]
+        // A missing request keeps a dim row, so the box's bottom border never moves up.
+        if (!q) return [{ t: '-', d: true }]
+        const hit = cacheText(q)
+        const cacheTone = hit < 20 ? PALETTE.red : hit < 50 ? PALETTE.amber : PALETTE.green
+        return [
+          ...loop(q.agent),
+          ...cell(tokens(q.input), need.input),
+          ...cell(tokens(q.output), need.output),
+          ...cell(`${hit}%`, need.cache, { c: cacheTone, d: cacheTone === undefined }),
+          ...cell(elapsed(q.ms), need.time, { d: true }),
         ]
-      : [[{ t: 'No model requests yet.', d: true }]]
-    const lastHit = asks[0] && asks[0].input ? asks[0].cached / asks[0].input : 1
-    const model = asks[0]?.model.replace(/^claude-/, '') ?? ''
+      }),
+    ]
+    const hit = asks[0] && asks[0].input ? asks[0].cached / asks[0].input : 1
+    const modelTone = hit < 0.5 ? PALETTE.amber : PALETTE.green
+    const modelLabel = asks[0] ? asks[0].model.replace(/^claude-/, '') : ''
 
     return (
       <Box flexDirection="column" paddingTop={1}>
         {isGrid ? <Text>{draw(glance, w - 3)}</Text> : line(glance)}
-        {frame('Context', zone(b.percent), contextRows)}
-        {limitRows.length ? frame('Limits', limitTone, limitRows) : null}
-        {frame('Tools', toolTone, toolRows, running ? `${running} running` : '')}
-        {frame('Requests', lastHit < 0.5 ? 'warning' : 'success', askRows, model)}
+        {frame('Context', zone(b.percent), contextRows, '', gap)}
+        {limitRows.length ? frame('Limits', limitTone, limitRows, '', gap) : null}
+        {frame('Timeline', timelineTone, timelineRows, laneLabel, gap)}
+        {frame('Where time went', shareTone, shareRows, '', gap)}
+        {frame('Slowest', PALETTE.amber, slowRows, '', gap)}
+        {frame('Requests', modelTone, askRows, modelLabel, gap)}
       </Box>
     )
   })
