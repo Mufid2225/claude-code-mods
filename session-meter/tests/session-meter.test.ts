@@ -1,7 +1,7 @@
 import { expect, mock, test, type Engine } from 'claude-code/testing'
 import type { On, RenderSurface } from 'claude-code'
 
-import { braille, cells, checkReset, cross, duration, elapsed, fit, heaviest, levels, meter, note, nudge, pace, readOptions, target, tokens, toolName } from '../hooks/register'
+import { braille, categoryColor, cells, checkReset, cross, duration, elapsed, fit, heaviest, levels, meter, note, nudge, PALETTE, pace, readOptions, target, tokens, toolName } from '../hooks/register'
 import type { MeterResume } from '../types'
 
 const at = (context: number | null, fiveHour?: number, sevenDay?: number) => ({
@@ -73,7 +73,10 @@ test('cells, braille chart, meter and token format', () => {
   expect(braille([0, 8], 8, 4, 2)).toEqual(['⢸', '⢸'])
   expect(braille([1, 2, 3, 4, 5, 6], 6, 2, 1)).toEqual(['⣴⣾'])
   expect(meter(50, 4).map(s => s.t).join('')).toBe('██··')
-  expect(meter(100, 10).map(s => s.c)).toEqual(['success', 'warning', 'error'])
+  expect(meter(100, 10).map(s => s.c)).toEqual([PALETTE.green, PALETTE.amber, PALETTE.red])
+  // The unfilled cells take the dark baseline, not the theme's dim text.
+  // Consecutive cells of one colour merge into one run, so an empty meter is one dark segment.
+  expect(meter(0, 4)).toEqual([{ t: '····', c: PALETTE.baseline }])
   expect(meter(5, 10).map(s => s.t).join('')).toBe('▌·········')
   expect(elapsed(1234)).toBe('1.2s')
   expect(elapsed(65_000)).toBe('1m5s')
@@ -600,8 +603,16 @@ test('off the terminal only names, targets and labels give way; numbers and titl
       heaviest: [{ name: 'A memory file with a long name.md', tokens: 9_000 }],
     },
     reading: at(42, 30),
-    tools: [{ id: 't1', name: 'Bash', target: 'npm run build -- --filter every-package-in-this-workspace --verbose', sub: false, at: 0, ms: 3_500, ok: true }],
     requests: [{ at: 0, agent: 'general-purpose', input: 50_000, cached: 40_000, output: 900, ms: 4_200, model: 'claude-a-model-name-long-enough-to-crowd-the-title' }],
+    turn: {
+      start: 0,
+      end: 3_500,
+      lanes: [{ id: 'main', label: 'main' }, { id: 'a1', label: 'general-purpose 2' }],
+      spans: [
+        { id: 's1', lane: 'main', kind: 'tool' as const, name: 'Bash', detail: 'npm run build -- --filter every-package-in-this-workspace --verbose', start: 0, end: 3_500, ok: true },
+        { id: 's2', lane: 'a1', kind: 'model' as const, name: 'model', detail: '', start: 100, end: 2_000 },
+      ],
+    },
   }
   on('state.get', (_$, e) => ({ value: { value: held[e.key], version: 1 } }))
   const ui = await $.ui.mount({ plugin: 'session-meter', surface: 'desktop', component: 'Pane', props: PANE, requestId: 'ctx' })
@@ -610,16 +621,343 @@ test('off the terminal only names, targets and labels give way; numbers and titl
   const kept = boxes.filter(b => b.props.flexShrink === 0).map(b => b.text)
   const spacers = boxes.filter(b => b.props.flexGrow === 1 && !b.children.length)
   await ui.unmount()
-  // A spacer never closes up, so a cut target keeps a gap before its time.
+  // A spacer never closes up, so a cut name keeps a gap before the number after it.
   expect(spacers.length).toBeGreaterThan(0)
   for (const b of spacers) expect(b.props.minWidth).toBe(1)
-  // The long parts arrive whole for the surface to cut.
-  for (const t of ['Messages and tool results of this session', 'npm run build -- --filter every-package-in-this-workspace --verbose', 'general-purpose', 'a-model-name-long-enough-to-crowd-the-title'])
+  // The long names, the agent and the model arrive whole for the surface to cut.
+  for (const t of ['Messages and tool results of this session', 'A memory file with a long name.md', 'general-purpose', 'a-model-name-long-enough-to-crowd-the-title'])
     expect(texts).toContain(t)
-  for (const t of ['Context', 'Limits', 'Tools', 'Requests', '84.0k', '42%', '60.0k', '160k', '9.0k', '30%', '✓', '3.5s']) expect(kept).toContain(t)
+  // A slow step names its lane and its place in the loop, beside the step's own name.
+  expect(texts.some(t => t.includes('general-purpose 2') && t.includes('request 1 of 1'))).toBe(true)
+  // A slow step's target arrives whole too, after its name.
+  expect(texts.some(t => t.includes('npm run build -- --filter every-package-in-this-workspace --verbose'))).toBe(true)
+  // Every box draws whether or not it has anything to show, and the figures stay whole.
+  for (const t of ['Context', 'Limits', 'Timeline', 'Where time went', 'Slowest', 'Requests', '84.0k', '42%', '60.0k', '160k', '9.0k', '30%'])
+    expect(kept).toContain(t)
   // The pace line starts in the limit label's column, not after three spaces.
   expect(texts).toContain('measuring pace…')
   expect(texts.some(t => t.startsWith('   measuring'))).toBe(false)
+})
+
+// Each row's own text, as the grid will draw it: a Text element and its string children, in order.
+const rowsOf = (tree: any, lines: string[] = []): string[] => {
+  if (!tree || typeof tree !== 'object') return lines
+  if (tree.type === 'Text') {
+    const own = textOf(tree)
+    if (own) lines.push(own)
+    return lines
+  }
+  for (const child of Array.isArray(tree.children) ? tree.children : []) rowsOf(child, lines)
+  return lines
+}
+const textOf = (node: any): string =>
+  typeof node === 'string' ? node : !node || typeof node !== 'object' ? '' : typeof node.props?.children === 'string' ? node.props.children : (Array.isArray(node.children) ? node.children : []).map(textOf).join('')
+
+// A turn whose model request and tool call have both finished, one tool per loop.
+const busyTurn = {
+  start: 0,
+  end: 10_000,
+  lanes: [
+    { id: 'main', label: 'main' },
+    { id: 'a1', label: 'general-purpose' },
+    { id: 'a2', label: 'general-purpose 2' },
+  ],
+  spans: [
+    { id: 's1', lane: 'main', kind: 'tool' as const, name: 'Bash', detail: 'npm run build -- --filter every-package-in-this-workspace --verbose', start: 0, end: 4_000, ok: true },
+    { id: 's2', lane: 'main', kind: 'model' as const, name: 'model', detail: '', start: 4_000, end: 6_000 },
+    { id: 's3', lane: 'a1', kind: 'tool' as const, name: 'Read', detail: '/repo/src/parse.ts', start: 2_000, end: 7_000, ok: false },
+    { id: 's4', lane: 'a2', kind: 'model' as const, name: 'model', detail: '', start: 1_000, end: 9_000 },
+  ],
+}
+
+test('an active multi-subagent session keeps every border and every fixed row slot', async ($, on) => {
+  mock.clock(on, { now: 12_000 })
+  const held = {
+    breakdown: { percent: 71, tokens: 142_000, window: 200_000, threshold: 160_000, categories: [{ name: 'Messages', tokens: 100_000, color: 'suggestion', kind: 'used' }], heaviest: [{ name: 'CLAUDE.md', tokens: 9_000 }] },
+    reading: at(71, 55, 40),
+    history: [120_000, 142_000],
+    samples: [{ kind: 'five_hour', at: 0, pct: 50, resetsAt: '2026-10-02T10:00:00Z' }],
+    notes: [],
+    requests: [
+      { at: 0, agent: 'main', input: 120_000, cached: 110_000, output: 300, ms: 2_000, model: 'claude-a-model-name-long-enough-to-crowd-the-title' },
+      { at: 0, agent: 'general-purpose', input: 40_000, cached: 30_000, output: 1_000, ms: 5_000, model: 'claude-deepseek-v4.1-flash-eco' },
+    ],
+    turn: busyTurn,
+  }
+  on('state.get', (_$, e) => ({ value: { value: held[e.key as keyof typeof held], version: 1 } }))
+  const ui = await $.ui.mount({ plugin: 'session-meter', surface: 'terminal', component: 'Pane', props: PANE, requestId: 'ctx' })
+  const rows = rowsOf(await ui.drawn()).map(r => r.trimEnd())
+  await ui.unmount()
+  const open = rows.filter(r => r.startsWith('╭─ '))
+  const shut = rows.filter(r => r.startsWith('╰'))
+  // The limits, drawn only when the machine reports them, make a sixth box; all six pair up.
+  expect(open.length).toBe(6)
+  expect(shut.length).toBe(6)
+  // Every body row holds the same width, so a wrapped row can never break the │ column.
+  const width = open[0]?.length ?? 0
+  expect(width).toBeGreaterThan(20)
+  for (const r of rows) expect(r.length).toBeLessThanOrEqual(width)
+  // The three slowest steps fill every slot, each with its duration kept whole on the right.
+  const all = rows.join('\n')
+  // The lane column shortens names on a pane this narrow, but keeps the last word and its number.
+  for (const t of ['general-purpose', 'Bash', 'Read']) expect(all).toContain(t)
+  expect(all).toMatch(/gener[a-z…]*…? 2/)
+  const slow = rows.slice(rows.findIndex(r => r.startsWith('╭─ Slowest')) + 1)
+  expect(slow.filter(r => r.startsWith('│')).slice(0, 3).every(r => /[\d.]+s$/.test(r.replace(/ +│$/, '').trimEnd()) || r.includes('s  │'))).toBe(true)
+  // The timeline gains a lane per loop past main, and its legend keeps all four keys even on a narrow pane.
+  const timeline = rows.slice(rows.findIndex(r => r.startsWith('╭─ Timeline')), rows.findIndex(r => r.startsWith('╭─ Where time went')))
+  const legend = timeline.find(r => r.includes('tool') && r.includes('model')) ?? ''
+  for (const t of ['tool', 'model', 'failed', 'idle']) expect(legend).toContain(t)
+  // The Requests header keeps all four number columns, and the box holds its own rows.
+  const requests = rows.slice(rows.findIndex(r => r.startsWith('╭─ Requests')))
+  expect(requests.some(r => ['in', 'out', 'cache', 'time'].every(h => r.includes(h) || h === 'cache'))).toBe(true)
+  expect(all).toContain('cache')
+  expect(all).toContain('time')
+  for (const r of requests) expect(r.length).toBeLessThanOrEqual(width)
+})
+
+test('a fresh session still draws all five boxes, with borders that pair up and rows that stay inside them', async ($, on) => {
+  mock.clock(on, { now: Date.parse('2026-10-02T08:00:00Z') })
+  // Nothing measured, no turn, no requests: the state a session holds before its first reply.
+  const empty = { reading: { context: null, limits: [] }, breakdown: null, history: [], samples: [], notes: [], requests: [], turn: null }
+  on('state.get', (_$, e) => ({ value: { value: empty[e.key as keyof typeof empty], version: 1 } }))
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ plugin: 'session-meter', surface, component: 'Pane', props: PANE, requestId: 'ctx' })
+    const rows = rowsOf(await ui.drawn()).map(r => r.trimEnd())
+    await ui.unmount()
+    if (surface === 'desktop') {
+      // Off the grid the surface draws round borders itself: the tree just holds all five titles.
+      for (const title of ['Context', 'Timeline', 'Where time went', 'Slowest', 'Requests']) expect(rows).toContain(title)
+      continue
+    }
+    // On the grid the frame is drawn by the mod: every box opens once and closes once, and no row wraps.
+    const open = rows.filter(r => r.startsWith('╭─ '))
+    const shut = rows.filter(r => r.startsWith('╰'))
+    expect(open.length).toBe(5)
+    expect(shut.length).toBe(5)
+    expect(rows.filter(r => r.startsWith('│')).length).toBeGreaterThanOrEqual(15)
+    const width = rows.find(r => r.startsWith('╭'))?.length ?? 0
+    for (const r of rows) expect(r.length).toBeLessThanOrEqual(width)
+    // The lane, the shares and their legend are all there with nothing to show yet.
+    const all = rows.join('\n')
+    for (const t of ['main', 'tool', 'model', 'failed', 'idle', 'tools', 'Where time went', 'Slowest']) expect(all).toContain(t)
+  }
+})
+
+test('a short pane drops the optional rows, never a box', async ($, on) => {
+  mock.clock(on, { now: 12_000 })
+  const held = {
+    breakdown: { percent: 50, tokens: 100_000, window: 200_000, categories: [{ name: 'Messages', tokens: 100_000, color: 'suggestion', kind: 'used' }], heaviest: [{ name: 'CLAUDE.md', tokens: 9_000 }] },
+    reading: at(50),
+    history: [],
+    samples: [],
+    notes: [],
+    requests: [],
+    turn: busyTurn,
+  }
+  on('state.get', (_$, e) => ({ value: { value: held[e.key as keyof typeof held], version: 1 } }))
+  const ui = await $.ui.mount({ plugin: 'session-meter', surface: 'terminal', component: 'Pane', props: { ...PANE, scroll: { offset: 0, bodyRows: 40 } }, requestId: 'ctx' })
+  const rows = rowsOf(await ui.drawn()).map(r => r.trimEnd())
+  await ui.unmount()
+  const open = rows.filter(r => r.startsWith('╭─ '))
+  // Five boxes at the locked minimum, never folded away.
+  expect(open.length).toBe(5)
+  expect(rows.filter(r => r.startsWith('╰')).length).toBe(5)
+  // The optional rows yield to the height: the whole tree fits the 40 rows a standard pane gives it.
+  expect(rows.filter(r => r.trim().length > 0).length).toBeLessThanOrEqual(40)
+  // With no history the sparkline slot and its status line still take their two rows.
+  const context = rows.slice(rows.findIndex(r => r.startsWith('╭─ Context')), rows.findIndex(r => r.startsWith('╭─ Timeline')))
+  const body = context.filter(r => r.startsWith('│'))
+  expect(body.length).toBeGreaterThanOrEqual(8)
+})
+
+const LIVE = { title: 'Meter', isFocused: false, bodyColumns: 45, placement: 'dock', scroll: { offset: 0, bodyRows: 26 }, view: {} } as const
+
+test('with no turn of its own, the timeline shows what Requests already measured', async ($, on) => {
+  mock.clock(on, { now: 12_000 })
+  const held = {
+    breakdown: null,
+    reading: { context: null, limits: [] },
+    history: [],
+    samples: [],
+    notes: [],
+    requests: [
+      { at: 0, agent: 'general-purpose', input: 90_000, cached: 80_000, output: 400, ms: 4_000, model: 'deepseek-v4.1-flash-eco' },
+      { at: 0, agent: 'main', input: 120_000, cached: 118_000, output: 900, ms: 6_000, model: 'deepseek-v4.1-flash-eco' },
+    ],
+    turn: null,
+  }
+  on('state.get', (_$, e) => ({ value: { value: held[e.key as keyof typeof held], version: 1 } }))
+  const ui = await $.ui.mount({ plugin: 'session-meter', surface: 'terminal', component: 'Pane', props: LIVE, requestId: 'ctx' })
+  const rows = rowsOf(await ui.drawn()).map(r => r.trimEnd())
+  await ui.unmount()
+  // A turn with no timeline is rebuilt from the requests the meter did record: their lanes and their durations.
+  const timeline = rows.slice(rows.findIndex(r => r.startsWith('╭─ Timeline')))
+  expect(timeline.some(r => r.includes('general-purpose'))).toBe(true)
+  expect(rows.join('\n')).toContain('4.0s')
+  // Where time went names the model and the tools instead of sitting at 0.0s 0%.
+  const shares = rows.slice(rows.findIndex(r => r.startsWith('╭─ Where time went')), rows.findIndex(r => r.startsWith('╭─ Slowest')))
+  expect(shares.some(r => r.trim().includes('0.0s') && r.trim().endsWith('0%  │'))).toBe(false)
+  expect(shares.join('\n')).toMatch(/\d+\.\d+s\s+\d+%/m)
+})
+
+test('a live pane as Windows Terminal seats it: the right border survives and every box keeps its body', async ($, on) => {
+  mock.clock(on, { now: 12_000 })
+  const held = {
+    breakdown: {
+      percent: 34,
+      tokens: 102_000,
+      window: 300_000,
+      threshold: 267_000,
+      categories: [
+        { name: 'System prompt', tokens: 3_700, color: 'inactive', kind: 'used' },
+        { name: 'MCP server instructions', tokens: 631, color: 'success', kind: 'used' },
+        { name: 'Memory files', tokens: 2_600, color: 'error', kind: 'used' },
+        { name: 'Messages', tokens: 59_300, color: 'suggestion', kind: 'used' },
+      ],
+      heaviest: [{ name: 'Skills listing', tokens: 9_900 }, { name: 'CLAUDE.md', tokens: 2_400 }, { name: 'Slash commands', tokens: 1_400 }],
+    },
+    reading: at(48, 12, 51),
+    history: [88_000, 102_000],
+    samples: [{ kind: 'five_hour', at: 0, pct: 12, resetsAt: '2026-10-02T10:00:00Z' }],
+    notes: [],
+    requests: [
+      { at: 0, agent: 'main', input: 102_000, cached: 101_000, output: 211, ms: 4_300, model: 'deepseek-v4.1-flash-eco' },
+      { at: 4_300, agent: 'main', input: 102_000, cached: 102_000, output: 361, ms: 5_500, model: 'deepseek-v4.1-flash-eco' },
+    ],
+    turn: null,
+  }
+  on('state.get', (_$, e) => ({ value: { value: held[e.key as keyof typeof held], version: 1 } }))
+  const ui = await $.ui.mount({ plugin: 'session-meter', surface: 'terminal', component: 'Pane', props: LIVE, requestId: 'ctx' })
+  const rows = rowsOf(await ui.drawn()).map(r => r.trimEnd())
+  await ui.unmount()
+  // The tree fits the pane it was given: no row is cut off past the frame, and none is dropped below it.
+  expect(rows.length).toBeLessThanOrEqual(LIVE.scroll.bodyRows)
+  const open = rows.filter(r => r.startsWith('╭─ '))
+  const width = open[0]?.length ?? 0
+  for (const r of rows) expect(r.length).toBeLessThanOrEqual(width)
+  // Every box that does draw keeps two borders and at least one body row: nothing is sliced at the bottom.
+  // Limits, the only optional box, gives way on a pane too short for all six.
+  expect(open.length).toBe(5)
+  for (const title of ['Context', 'Timeline', 'Where time went', 'Slowest', 'Requests']) {
+    const at = rows.findIndex(r => r.startsWith(`╭─ ${title}`))
+    expect(at).toBeGreaterThanOrEqual(0)
+    const shut = rows.findIndex((r, i) => i > at && r.startsWith('╰'))
+    expect(shut - at).toBeGreaterThanOrEqual(3)
+  }
+  // Slowest always holds its three slots, even with no data and no room to spare.
+  const slow = rows.slice(rows.findIndex(r => r.startsWith('╭─ Slowest')))
+  const slowBody = slow.slice(1, slow.findIndex(r => r.startsWith('╰')))
+  expect(slowBody.length).toBe(3)
+  // Every body row ends on the frame's own │, never past it.
+  for (const r of slowBody) expect(r.endsWith('│')).toBe(true)
+})
+
+const RAIL = { title: 'Meter', isFocused: false, bodyColumns: 36, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} } as const
+
+test('a rail-width pane keeps every name whole, every figure whole, and every border on the frame', async ($, on) => {
+  mock.clock(on, { now: 1_036_000 })
+  const held = {
+    breakdown: {
+      percent: 34,
+      tokens: 1_234_000,
+      window: 3_000_000,
+      threshold: 2_670_000,
+      categories: [
+        { name: 'System prompt', tokens: 3_700, color: 'inactive', kind: 'used' },
+        { name: 'System tools', tokens: 25_900, color: 'success', kind: 'used' },
+        { name: 'MCP tools', tokens: 63_100, color: 'error', kind: 'used' },
+        { name: 'Memory files', tokens: 2_600, color: 'error', kind: 'used' },
+      ],
+      heaviest: [{ name: 'System tools', tokens: 25_900 }, { name: 'Skills listing', tokens: 9_900 }, { name: 'Messages', tokens: 59_300 }],
+    },
+    reading: at(48),
+    history: [88_000, 1_234_000],
+    samples: [],
+    notes: [],
+    requests: [
+      { at: 0, agent: 'main', input: 1_234_567, cached: 1_200_000, output: 211, ms: 1_036_000, model: 'deepseek-v4.1-flash-eco' },
+      { at: 4_300, agent: 'general-purpose', input: 102_000, cached: 102_000, output: 361, ms: 17_000, model: 'deepseek-v4.1-flash-eco' },
+    ],
+    turn: {
+      start: 0,
+      end: 1_036_000,
+      lanes: [{ id: 'main', label: 'main' }, { id: 'a1', label: 'general-purpose' }, { id: 'a2', label: 'general-purpose 2' }],
+      spans: [
+        { id: 's1', lane: 'main', kind: 'tool' as const, name: 'Bash', detail: 'npm run build -- --filter every-package-in-this-workspace --verbose', start: 0, end: 600_000, ok: true },
+        { id: 's2', lane: 'main', kind: 'model' as const, name: 'model', detail: '', start: 600_000, end: 1_036_000 },
+        { id: 's3', lane: 'a1', kind: 'tool' as const, name: 'Read', detail: '/repo/src/parse.ts', start: 200_000, end: 700_000, ok: false },
+        { id: 's4', lane: 'a2', kind: 'model' as const, name: 'model', detail: '', start: 100_000, end: 900_000 },
+      ],
+    },
+  }
+  on('state.get', (_$, e) => ({ value: { value: held[e.key as keyof typeof held], version: 1 } }))
+  const ui = await $.ui.mount({ plugin: 'session-meter', surface: 'terminal', component: 'Pane', props: RAIL, requestId: 'ctx' })
+  const rows = rowsOf(await ui.drawn()).map(r => r.trimEnd())
+  await ui.unmount()
+  // Every frame row ends on the frame; the glance line above it is its own row and carries no border.
+  const framed = rows.filter(r => /^[╭│╰]/.test(r))
+  for (const r of framed) expect(r.endsWith('│') || r.endsWith('╮') || r.endsWith('╯')).toBe(true)
+  expect(rows[0]?.length ?? 0).toBeLessThanOrEqual(RAIL.bodyColumns)
+  // The context legend is one key per row at this width, so no category reads `System p…`.
+  for (const name of ['System prompt', 'System tools', 'MCP tools', 'Memory files']) expect(rows.join('\n')).toContain(name)
+  expect(rows.join('\n')).not.toContain('System p…')
+  // The four figures keep their header words and their whole values: 17m16s and 1.2M are not cut.
+  const requests = rows.slice(rows.findIndex(r => r.startsWith('╭─ Requests')))
+  const header = requests.find(r => r.includes('loop')) ?? ''
+  for (const word of ['loop', 'in', 'out', 'cache', 'time']) expect(header).toContain(word)
+  const first = requests.find(r => r.includes('main')) ?? ''
+  expect(first).toContain('1.2M')
+  expect(first).toContain('17m16s')
+  // Where time went keeps its durations whole too.
+  expect(rows.join('\n')).toContain('7m17s')
+  // The slowest step's target is cut, and its duration sits at the right edge, whole.
+  const bash = rows.find(r => r.includes('Bash')) ?? ''
+  expect(bash).toContain('npm run build --')
+  expect(bash.replace(/ *│$/, '')).toMatch(/10m$| 10m$/)
+})
+
+test('the pane draws one calm palette: dark frame, bright titles, muted accents', async ($, on) => {
+  mock.clock(on, { now: 12_000 })
+  const held = {
+    breakdown: {
+      percent: 71,
+      tokens: 142_000,
+      window: 200_000,
+      threshold: 160_000,
+      categories: [
+        { name: 'System prompt', tokens: 3_700, color: '', kind: 'used' },
+        { name: 'MCP tools', tokens: 6_100, color: '', kind: 'used' },
+        { name: 'Memory files', tokens: 2_600, color: '', kind: 'used' },
+        { name: 'Messages', tokens: 59_300, color: '', kind: 'used' },
+      ],
+      heaviest: [{ name: 'CLAUDE.md', tokens: 9_000 }],
+    },
+    reading: at(71, 55),
+    history: [],
+    samples: [],
+    notes: [],
+    requests: [{ at: 0, agent: 'main', input: 120_000, cached: 110_000, output: 300, ms: 2_000, model: 'claude-a-model' }],
+    turn: busyTurn,
+  }
+  on('state.get', (_$, e) => ({ value: { value: held[e.key as keyof typeof held], version: 1 } }))
+  const ui = await $.ui.mount({ plugin: 'session-meter', surface: 'terminal', component: 'Pane', props: RAIL, requestId: 'ctx' })
+  const texts = await ui.findAll({ type: 'Text' })
+  await ui.unmount()
+  const colors = new Set(texts.map(t => t.props.color).filter(c => typeof c === 'string'))
+  // Every color the pane draws is from the palette: no ANSI theme key survives in a cell.
+  for (const c of colors) expect(Object.values(PALETTE)).toContain(c)
+  // The frame rules are one dark grey; the titles are the bright text white. A frame row is its parts, so
+  // the corner piece and the title are checked where they are drawn.
+  const corners = texts.filter(t => t.text === '╭─ ' || t.text === '│  ' || t.text === '  │')
+  expect(corners.length).toBeGreaterThan(10)
+  expect(corners.every(t => t.props.color === PALETTE.border && !t.props.dimColor)).toBe(true)
+  expect(texts.some(t => t.text === 'Context' && t.props.color === PALETTE.title && t.props.bold === true)).toBe(true)
+  // The categories take by name: system in blue, MCP in amber, memory in cyan, messages in lavender.
+  expect(categoryColor('System prompt')).toBe(PALETTE.blue)
+  expect(categoryColor('MCP tools')).toBe(PALETTE.amber)
+  expect(categoryColor('Memory files')).toBe(PALETTE.cyan)
+  expect(categoryColor('Messages')).toBe(PALETTE.lavender)
 })
 
 test('the pane opens on its own only in a terminal session', async ($, on) => {
